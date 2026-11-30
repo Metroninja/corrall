@@ -288,9 +288,10 @@ async fn spawn_proxy(mut cfg: Config) -> Proxy {
     test_env();
     cfg.proxy.api_key = KEY.into();
     cfg.ensure_account_ids();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Bound once and kept: a port found free, let go and bound again later
+    // can be another test's by then.
+    let listener = bind_listener("127.0.0.1:0".parse().unwrap()).await.expect("bind test listener");
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     cfg.proxy.port = port;
     // These tests drive one pool; `Pools` hands back the default fleet for any
     // request that arrives without a /pool/<name> prefix.
@@ -311,9 +312,7 @@ async fn spawn_proxy(mut cfg: Config) -> Proxy {
         history: Default::default(),
     }));
     let (_stx, srx) = tokio::sync::watch::channel(false);
-    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let c2 = ctx.clone();
-    let listener = bind_listener(bind).await.expect("bind test listener");
     tokio::spawn(async move {
         let _ = serve(c2, listener, srx).await;
     });
