@@ -1478,6 +1478,7 @@ async fn activity_feed_resumes_after_the_last_event_a_listener_saw() {
     // Having missed nothing, it is sent nothing old: only where the feed
     // stands, and then what comes next.
     let feed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).header("last-event-id", &at_four).send().await.unwrap();
+    assert_eq!(feed.headers().get("x-corrall-feed").unwrap(), "resumable", "said before the first event");
     let mut stream = feed.bytes_stream();
     let mut parser = SseParser::default();
     let opening = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("greeting").unwrap().unwrap();
@@ -1488,6 +1489,50 @@ async fn activity_feed_resumes_after_the_last_event_a_listener_saw() {
     let events = parser.feed(&chunk);
     assert!(matches!(Activity::from_json(&events[0]), Some(Activity::Log(line)) if line == "five"), "{events:?}");
     assert_ne!(parser.last_id(), Some(at_four.as_str()), "a live event moves the position on");
+}
+
+/// A listener that falls further behind than the server holds for it (a
+/// laptop asleep on a connection that stays up) is not sent what is left with
+/// a hole in it. Its stream ends, and coming back with the last event it got
+/// it is replayed the rest from the history.
+#[tokio::test]
+async fn activity_feed_ends_a_lagged_stream_so_the_listener_resumes_without_a_hole() {
+    use corrall::attach::SseParser;
+    use corrall::proxy::server::Activity;
+    use futures_util::StreamExt;
+    let mock = spawn_mock().await;
+    let p = spawn_proxy(cfg_with(vec![account("a", "tok-a", 0, &mock.url())])).await;
+    let feed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).send().await.unwrap();
+    let mut stream = feed.bytes_stream();
+    let mut parser = SseParser::default();
+    let opening = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("greeting").unwrap().unwrap();
+    assert!(parser.feed(&opening).is_empty());
+
+    // More happens than the feed's channel holds, with the listener away.
+    let events = 700;
+    (1..=events).for_each(|n| p.ctx.history.record(Activity::Log(format!("event {n}"))));
+    let mut got = 0;
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("the stream ends rather than stall") {
+        got += parser.feed(&chunk.unwrap()).len();
+    }
+    assert!(got < events, "it cannot have been sent all of them: {got}");
+
+    let resumed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).header("last-event-id", parser.last_id().unwrap()).send().await.unwrap();
+    let mut stream = resumed.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut lines = Vec::new();
+    while lines.len() < events - got {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("feed kept flowing").unwrap().unwrap();
+        lines.extend(parser.feed(&chunk).iter().map(|ev| match Activity::from_json(ev) {
+            Some(Activity::Past { event, .. }) => match *event {
+                Activity::Log(line) => line,
+                other => format!("{other:?}"),
+            },
+            other => format!("not from the history: {other:?}"),
+        }));
+    }
+    let expected: Vec<String> = (got + 1..=events).map(|n| format!("event {n}")).collect();
+    assert_eq!(lines, expected);
 }
 
 /// A TCP relay in front of `to` whose connections can all be cut at once, as
@@ -1540,9 +1585,15 @@ async fn attached_dashboard_is_sent_what_its_feed_missed_while_down() {
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the feed kept flowing").unwrap()
     }
 
-    settle().await;
+    // An answer means the server is up and keeping what happens. Whether
+    // the dashboard's feed is up yet or not, it is shown the first line.
+    assert_eq!(http().get(p.url("/corrall/health")).header("x-api-key", KEY).send().await.unwrap().status(), 200);
     say("one");
-    assert!(matches!(next(&mut rx).await, Activity::Log(line) if line == "one"));
+    let first = match next(&mut rx).await {
+        Activity::Past { event, .. } => *event,
+        live => live,
+    };
+    assert!(matches!(first, Activity::Log(ref line) if line == "one"), "{first:?}");
 
     relay.cut();
     settle().await;

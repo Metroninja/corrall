@@ -905,6 +905,13 @@ pub const SESSIONS_LIMIT: usize = 100;
 /// stream is alive.
 pub const ACTIVITY_PING: Duration = Duration::from_secs(15);
 
+/// Response header on the activity feed, and its value from a server that
+/// numbers the feed's events and resumes after the one a client names in
+/// `Last-Event-ID`. A client is told before the first event whether what it
+/// is about to be sent is what it missed or the whole history.
+pub const FEED_HEADER: &str = "x-corrall-feed";
+pub const FEED_RESUMABLE: &str = "resumable";
+
 /// `GET /corrall/activity` — the activity feed as server-sent events: one
 /// `data:` line per event carrying [`Activity::to_json`], under an `id:`
 /// line with its place in the feed, and a `: ping` comment every
@@ -945,8 +952,11 @@ fn activity_stream(ctx: &Ctx, last_seen: Option<&str>) -> Response<BoxBody> {
             let frame = tokio::select! {
                 r = rx.recv() => match r {
                     Ok((number, a)) => format!("id: {}\ndata: {}\n\n", id(number), a.to_json(&titles, crate::quota::now_ms())),
-                    Err(RecvError::Lagged(n)) => format!("data: {}\n\n", Activity::Log(format!("activity feed lagged; {n} events dropped")).to_json(&titles, 0)),
-                    Err(RecvError::Closed) => break,
+                    // The listener fell further behind than the channel
+                    // holds. What it has not been sent is still in the
+                    // history, so end here: it comes back naming the last
+                    // event it got and is replayed the rest.
+                    Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
                 },
                 _ = ping.tick() => ": ping\n\n".to_string(),
             };
@@ -961,6 +971,7 @@ fn activity_stream(ctx: &Ctx, last_seen: Option<&str>) -> Response<BoxBody> {
     r.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
     r.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     r.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    r.headers_mut().insert(FEED_HEADER, HeaderValue::from_static(FEED_RESUMABLE));
     r
 }
 

@@ -11,14 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::cli::AttachArgs;
 use crate::config::Config;
-use crate::proxy::server::{AccountChange, Activity, ACTIVITY_PING};
+use crate::proxy::server::{AccountChange, Activity, ACTIVITY_PING, FEED_HEADER, FEED_RESUMABLE};
 use crate::security::safe_text;
 
 /// How often the status document is re-fetched.
@@ -35,6 +34,11 @@ const FEED_SILENT: Duration = Duration::from_secs(ACTIVITY_PING.as_secs() * 3);
 /// A feed that is back within this long, with what it missed, is not worth a
 /// line in the pane: a laptop's feed does that every time the laptop wakes.
 const BRIEF_OUTAGE: Duration = Duration::from_secs(30);
+/// How many events may wait for the pane before the feed holds back. The
+/// pane draws once per event, far slower than a replay arrives, and past the
+/// channel's size the oldest would be dropped.
+const PANE_BACKLOG: usize = ACTIVITY_BUFFER / 2;
+const ACTIVITY_BUFFER: usize = 512;
 /// An SSE line longer than this is not one of ours; drop the buffer.
 const LINE_MAX: usize = 1 << 20;
 
@@ -121,12 +125,22 @@ pub struct Remote {
 enum Replay {
     /// The first connection: they are what led up to now.
     History,
-    /// A connection that said where the last one stopped: they are what
-    /// happened in between.
+    /// A reconnection to a server that resumes: they are what happened
+    /// since the last event this one saw.
     Missed,
     /// A reconnection to a server that cannot resume: they are its whole
     /// history again, most of it on screen already.
     Skip,
+}
+
+/// A feed connection that has started to speak.
+struct Feed {
+    response: reqwest::Response,
+    /// Its first bytes.
+    opening: bytes::Bytes,
+    /// Whether the server numbers its events and resumes after the one named
+    /// in `Last-Event-ID`.
+    resumable: bool,
 }
 
 /// A feed that is down.
@@ -139,8 +153,9 @@ struct Outage {
     last_heard: SystemTime,
     /// Why the connection ended, if one did.
     why: String,
-    /// Whether the pane has been told.
-    told: bool,
+    /// Whether the pane has been told and, if so, whether what it was told
+    /// was the server's own answer (a refusal) rather than a dead link.
+    told: Option<bool>,
 }
 
 impl Remote {
@@ -155,7 +170,7 @@ impl Remote {
         // as long as the dashboard is.
         let client =
             reqwest::Client::builder().use_rustls_tls().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(CALL_TIMEOUT).build()?;
-        let (activity, _) = broadcast::channel(512);
+        let (activity, _) = broadcast::channel(ACTIVITY_BUFFER);
         Ok(Remote {
             base,
             key: key.to_string(),
@@ -344,15 +359,9 @@ impl Remote {
         let mut connected_before = false;
         let mut outage: Option<Outage> = None;
         loop {
-            let mut req = self.client.get(format!("{}/corrall/activity", self.base)).header("x-api-key", &self.key);
-            if let Some(id) = &last_id {
-                req = req.header("last-event-id", id);
-            }
-            // What is wrong, and whether it is the server's answer rather
-            // than a link that may be back in a moment.
-            let problem = match req.send().await {
-                Ok(r) if r.status().is_success() => {
-                    let replay = match (connected_before, last_id.is_some()) {
+            match self.open_feed(last_id.as_deref()).await {
+                Ok(feed) => {
+                    let replay = match (connected_before, feed.resumable) {
                         (false, _) => Replay::History,
                         (true, true) => Replay::Missed,
                         (true, false) => Replay::Skip,
@@ -366,29 +375,21 @@ impl Remote {
                                 span(away),
                                 o.why
                             )),
-                            _ if o.told => self.say(&format!("attach: activity feed is back after {}", span(away))),
+                            _ if o.told.is_some() => self.say(&format!("attach: activity feed is back after {}", span(away))),
                             _ => {}
                         }
                     }
                     connected_before = true;
                     delay = RECONNECT_MIN;
-                    let (why, last_heard) = self.pump(r, replay, &mut last_id).await;
-                    outage = Some(Outage { noticed: Instant::now(), last_heard, why, told: false });
-                    None
+                    let (why, last_heard) = self.pump(feed, replay, &mut last_id).await;
+                    outage = Some(Outage { noticed: Instant::now(), last_heard, why, told: None });
                 }
-                // A daemon from before the feed existed. Status still polls,
-                // so the table works; say why the pane is quiet.
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-                    Some(("this server predates /corrall/activity; update and restart it for a live pane".to_string(), true))
-                }
-                Ok(r) => Some((format!("activity feed refused (HTTP {})", r.status()), true)),
-                Err(e) => Some((format!("activity feed is down ({})", root_cause(&e)), false)),
-            };
-            if let Some((problem, answered)) = problem {
-                let o = outage.get_or_insert_with(|| Outage { noticed: Instant::now(), last_heard: SystemTime::now(), why: String::new(), told: false });
-                if !o.told && (answered || o.noticed.elapsed() >= BRIEF_OUTAGE) {
-                    o.told = true;
-                    self.say(&format!("WARN attach: {problem}; retrying"));
+                Err((problem, answered)) => {
+                    let o = outage.get_or_insert_with(|| Outage { noticed: Instant::now(), last_heard: SystemTime::now(), why: String::new(), told: None });
+                    if worth_a_line(o.told, answered, o.noticed.elapsed()) {
+                        o.told = Some(answered);
+                        self.say(&format!("WARN attach: {problem}; retrying"));
+                    }
                 }
             }
             tokio::time::sleep(delay).await;
@@ -396,22 +397,49 @@ impl Remote {
         }
     }
 
+    /// Ask for the feed and wait for its first bytes: the greeting a server
+    /// sends at once. A 200 with nothing behind it is not a feed. The error
+    /// is what is wrong, and whether that is the server's own answer rather
+    /// than a link that may be back in a moment.
+    async fn open_feed(&self, last_id: Option<&str>) -> std::result::Result<Feed, (String, bool)> {
+        let down = |why: String| (format!("activity feed is down ({why})"), false);
+        let silent = || down(format!("silent for {}s", self.feed_silent.as_secs()));
+        let mut req = self.client.get(format!("{}/corrall/activity", self.base)).header("x-api-key", &self.key);
+        if let Some(id) = last_id {
+            req = req.header("last-event-id", id);
+        }
+        // The client's own timeout covers connecting, not a server that
+        // accepts and then says nothing.
+        let mut response = match tokio::time::timeout(self.feed_silent, req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(down(root_cause(&e))),
+            Err(_) => return Err(silent()),
+        };
+        match response.status() {
+            s if s.is_success() => {}
+            // A daemon from before the feed existed. Status still polls, so
+            // the table works; say why the pane is quiet.
+            reqwest::StatusCode::NOT_FOUND => return Err(("this server predates /corrall/activity; update and restart it for a live pane".into(), true)),
+            s => return Err((format!("activity feed refused (HTTP {s})"), true)),
+        }
+        let resumable = response.headers().get(FEED_HEADER).is_some_and(|v| v == FEED_RESUMABLE);
+        let opening = match tokio::time::timeout(self.feed_silent, response.chunk()).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => return Err(down("closed by server".into())),
+            Ok(Err(e)) => return Err(down(root_cause(&e))),
+            Err(_) => return Err(silent()),
+        };
+        Ok(Feed { response, opening, resumable })
+    }
+
     /// Read one feed connection until it ends; returns why, and when it was
     /// last heard from. `last_id` follows the events as they are handled.
-    async fn pump(&self, r: reqwest::Response, replay: Replay, last_id: &mut Option<String>) -> (String, SystemTime) {
-        let mut stream = r.bytes_stream();
+    async fn pump(&self, feed: Feed, replay: Replay, last_id: &mut Option<String>) -> (String, SystemTime) {
+        let Feed { mut response, opening, .. } = feed;
         let mut parser = SseParser::default();
-        let mut last_heard = SystemTime::now();
+        let mut chunk = opening;
         loop {
-            let chunk = match tokio::time::timeout(self.feed_silent, stream.next()).await {
-                Ok(Some(Ok(c))) => c,
-                Ok(Some(Err(e))) => return (root_cause(&e), last_heard),
-                Ok(None) => return ("closed by server".into(), last_heard),
-                // No event and no ping: the other end is gone and nothing
-                // told this one, as after a sleep the server gave up during.
-                Err(_) => return (format!("silent for {}s", self.feed_silent.as_secs()), last_heard),
-            };
-            last_heard = SystemTime::now();
+            let last_heard = SystemTime::now();
             for ev in parser.feed(&chunk) {
                 let a = match (Activity::from_json(&ev), replay) {
                     (Some(Activity::Past { .. }), Replay::Skip) | (None, _) => continue,
@@ -419,18 +447,52 @@ impl Remote {
                     (Some(a), _) => a,
                 };
                 let _ = self.activity.send(a);
+                self.let_the_pane_catch_up().await;
             }
             if let Some(id) = parser.last_id() {
                 if last_id.as_deref() != Some(id) {
                     *last_id = Some(id.to_string());
                 }
             }
+            chunk = match tokio::time::timeout(self.feed_silent, response.chunk()).await {
+                Ok(Ok(Some(c))) => c,
+                Ok(Ok(None)) => return ("closed by server".into(), last_heard),
+                Ok(Err(e)) => return (root_cause(&e), last_heard),
+                // No event and no ping: the other end is gone and nothing
+                // told this one, as after a sleep the server gave up during.
+                Err(_) => return (format!("silent for {}s", self.feed_silent.as_secs()), last_heard),
+            };
+        }
+    }
+
+    /// Hold a replay back while the pane has [`PANE_BACKLOG`] events still to
+    /// draw, so that the channel does not drop the oldest of them. Not for
+    /// long: a pane that has stopped reading must not stop the feed.
+    async fn let_the_pane_catch_up(&self) {
+        for _ in 0..200 {
+            if self.activity.len() < PANE_BACKLOG {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     /// A line about the link itself, into the same pane as the daemon's.
     fn say(&self, line: &str) {
         let _ = self.activity.send(Activity::Log(line.to_string()));
+    }
+}
+
+/// Whether a failed attempt to get the feed back is news for the pane.
+/// `told` is what it has been told about this outage (see [`Outage`]),
+/// `answered` whether this failure is the server's own answer, `trying` how
+/// long the feed has been down, in time spent trying. A dead link is worth
+/// a line once it has lasted; an answer is worth one at once, also after a
+/// line about the link, since waiting will not change it.
+fn worth_a_line(told: Option<bool>, answered: bool, trying: Duration) -> bool {
+    match told {
+        None => answered || trying >= BRIEF_OUTAGE,
+        Some(told_answer) => answered && !told_answer,
     }
 }
 
@@ -556,17 +618,47 @@ mod tests {
         assert_eq!((span(3600), span(7 * 3600 + 13 * 60 + 5)), ("1h00m".to_string(), "7h13m".to_string()));
     }
 
-    /// A stand-in for the server's feed: each connection is answered with
-    /// the next body, then closed, or left open and silent if the body ends
-    /// in `<hold>`. Yields the head of each request as it arrives, lowercased.
-    async fn feed_server(bodies: Vec<&'static str>) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    #[test]
+    fn a_dead_link_is_news_once_it_lasts_and_an_answer_at_once() {
+        let (short, long) = (Duration::from_secs(5), BRIEF_OUTAGE);
+        assert!(!worth_a_line(None, false, short), "a laptop waking up");
+        assert!(worth_a_line(None, false, long));
+        assert!(worth_a_line(None, true, short), "a 401 is not going to pass");
+        // One line per outage about the link, however long it goes on.
+        assert!(!worth_a_line(Some(false), false, long * 10));
+        // Then the server comes back and refuses: that is something else.
+        assert!(worth_a_line(Some(false), true, long));
+        assert!(!worth_a_line(Some(true), true, long) && !worth_a_line(Some(true), false, long));
+    }
+
+    const GREETING: &str = ": corrall activity\n\n";
+
+    /// A feed response as the server sends it, `resumable` or as a server
+    /// from before event ids did, with `body` behind it.
+    fn feed(resumable: bool, body: &str) -> String {
+        let header = if resumable { "x-corrall-feed: resumable\r\n" } else { "" };
+        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{header}connection: close\r\n\r\n{body}")
+    }
+
+    /// One feed event, with an id and a time when given.
+    fn event(id: Option<&str>, line: &str, at: Option<i64>) -> String {
+        let id = id.map(|id| format!("id: {id}\n")).unwrap_or_default();
+        let at = at.map(|at| format!(",\"at\":{at}")).unwrap_or_default();
+        format!("{id}data: {{\"type\":\"log\",\"line\":\"{line}\"{at}}}\n\n")
+    }
+
+    /// A stand-in for the server: each connection is sent the next response
+    /// of the script, then closed, or left open and silent if the response
+    /// ends in `<hold>`. Yields the head of each request as it arrives,
+    /// lowercased.
+    async fn feed_server(script: Vec<String>) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (heads, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut held = Vec::new();
-            for body in bodies {
+            for response in script {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut head = Vec::new();
                 let mut buf = [0u8; 1024];
@@ -577,11 +669,11 @@ mod tests {
                     }
                 }
                 let _ = heads.send(String::from_utf8_lossy(&head).to_lowercase());
-                let (body, hold) = match body.strip_suffix("<hold>") {
-                    Some(b) => (b, true),
-                    None => (body, false),
+                let (response, hold) = match response.strip_suffix("<hold>") {
+                    Some(r) => (r, true),
+                    None => (response.as_str(), false),
                 };
-                sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+                sock.write_all(response.as_bytes()).await.unwrap();
                 match hold {
                     true => held.push(sock),
                     false => drop(sock),
@@ -611,7 +703,7 @@ mod tests {
                 other => format!("{other:?}"),
             }
         }
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the feed kept flowing").unwrap() {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the feed kept flowing").expect("nothing was dropped") {
             Activity::Past { at, event } => format!("past@{at} {}", line(&event)),
             Activity::Missed { at, event } => format!("missed@{at} {}", line(&event)),
             a => line(&a),
@@ -624,10 +716,10 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_feed_picks_up_where_it_stopped_without_a_word() {
         let (base, mut heads) = feed_server(vec![
-            ": corrall activity\n\nid: 5-1\ndata: {\"type\":\"log\",\"line\":\"one\",\"at\":1000}\n\nid: 5-2\ndata: {\"type\":\"log\",\"line\":\"two\"}\n\n",
-            ": corrall activity\n\nid: 5-3\ndata: {\"type\":\"log\",\"line\":\"three\",\"at\":2000}\n\nid: 5-4\ndata: {\"type\":\"log\",\"line\":\"four\"}\n\n",
+            feed(true, &[GREETING, &event(Some("5-1"), "one", Some(1000)), &event(Some("5-2"), "two", None)].concat()),
+            feed(true, &[GREETING, &event(Some("5-3"), "three", Some(2000)), &event(Some("5-4"), "four", None)].concat()),
             // Nothing missed this time: only where the feed stands.
-            ": corrall activity\n\nid: 5-4\n\ndata: {\"type\":\"log\",\"line\":\"five\"}\n\n",
+            feed(true, &[GREETING, "id: 5-4\n\n", &event(None, "five", None)].concat()),
         ])
         .await;
         let mut rx = tail(&base, FEED_SILENT);
@@ -647,8 +739,8 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_cannot_resume_gets_one_line_for_the_gap() {
         let (base, mut heads) = feed_server(vec![
-            ": corrall activity\n\ndata: {\"type\":\"log\",\"line\":\"one\",\"at\":1000}\n\ndata: {\"type\":\"log\",\"line\":\"two\"}\n\n",
-            ": corrall activity\n\ndata: {\"type\":\"log\",\"line\":\"one\",\"at\":1000}\n\ndata: {\"type\":\"log\",\"line\":\"three\"}\n\n",
+            feed(false, &[GREETING, &event(None, "one", Some(1000)), &event(None, "two", None)].concat()),
+            feed(false, &[GREETING, &event(None, "one", Some(1000)), &event(None, "three", None)].concat()),
         ])
         .await;
         let mut rx = tail(&base, FEED_SILENT);
@@ -664,14 +756,30 @@ mod tests {
         assert!(!heads.recv().await.unwrap().contains("last-event-id"));
     }
 
+    /// The server is updated under an open dashboard: the old one gave no
+    /// ids, the new one says it resumes. All it has is from after the
+    /// restart, so all of it was missed, and none of it is a gap.
+    #[tokio::test]
+    async fn a_server_updated_under_an_open_dashboard_is_believed() {
+        let (base, _heads) = feed_server(vec![
+            feed(false, &[GREETING, &event(None, "one", None)].concat()),
+            feed(true, &[GREETING, &event(Some("9-1"), "two", Some(2000)), &event(Some("9-2"), "three", None)].concat()),
+        ])
+        .await;
+        let mut rx = tail(&base, FEED_SILENT);
+        assert_eq!(next(&mut rx).await, "one");
+        assert_eq!(next(&mut rx).await, "missed@2000 two");
+        assert_eq!(next(&mut rx).await, "three");
+    }
+
     /// After a sleep the server gave up during, the socket here is still
     /// open and nothing will ever arrive on it. The pings going quiet is
     /// what says so.
     #[tokio::test]
     async fn a_feed_gone_silent_is_reconnected() {
         let (base, mut heads) = feed_server(vec![
-            ": corrall activity\n\nid: 5-1\ndata: {\"type\":\"log\",\"line\":\"one\"}\n\n<hold>",
-            ": corrall activity\n\nid: 5-2\ndata: {\"type\":\"log\",\"line\":\"two\",\"at\":2000}\n\n<hold>",
+            feed(true, &[GREETING, &event(Some("5-1"), "one", None), "<hold>"].concat()),
+            feed(true, &[GREETING, &event(Some("5-2"), "two", Some(2000)), "<hold>"].concat()),
         ])
         .await;
         let mut rx = tail(&base, Duration::from_millis(300));
@@ -679,6 +787,34 @@ mod tests {
         heads.recv().await.unwrap();
         assert!(heads.recv().await.unwrap().contains("last-event-id: 5-1"));
         assert_eq!(next(&mut rx).await, "missed@2000 two");
+    }
+
+    /// A server that takes the request and never answers it, and one that
+    /// answers 200 with nothing behind it, are attempts that failed, not
+    /// feeds: the next connection is still the first, and shows the history.
+    #[tokio::test]
+    async fn a_connection_that_never_speaks_is_not_a_feed() {
+        for no_feed in ["<hold>".to_string(), feed(true, "")] {
+            let (base, _heads) = feed_server(vec![no_feed, feed(true, &[GREETING, &event(Some("5-1"), "one", Some(1000)), "<hold>"].concat())]).await;
+            let mut rx = tail(&base, Duration::from_millis(300));
+            assert_eq!(next(&mut rx).await, "past@1000 one");
+        }
+    }
+
+    /// The pane draws once per event; a replay arrives all at once. More of
+    /// it than the channel holds must wait for the pane, not push the
+    /// oldest events out.
+    #[tokio::test]
+    async fn a_replay_longer_than_the_channel_waits_for_the_pane() {
+        let events = ACTIVITY_BUFFER + 150;
+        let replay: String = (1..=events).map(|n| event(Some(&format!("5-{n}")), &format!("event {n}"), Some(1000))).collect();
+        let (base, _heads) = feed_server(vec![feed(true, &[GREETING, &replay, "<hold>"].concat())]).await;
+        let mut rx = tail(&base, FEED_SILENT);
+        // The pane is busy with something else for a moment.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for n in 1..=events {
+            assert_eq!(next(&mut rx).await, format!("past@1000 event {n}"));
+        }
     }
 
     #[test]
