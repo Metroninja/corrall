@@ -101,34 +101,103 @@ pub enum Activity {
         at: i64,
         event: Box<Activity>,
     },
+    /// Something that happened at `at` while this listener's feed was down.
+    /// Shown with its time like a [`Activity::Past`] event, but nobody has
+    /// shown or logged it before. Made by `corrall attach` out of the replay
+    /// it asked for when it reconnected; never sent.
+    Missed {
+        at: i64,
+        event: Box<Activity>,
+    },
 }
 
 /// The last [`HISTORY_MAX`] activity events, so a dashboard opened on a
-/// running server starts with what led up to now instead of an empty pane.
-#[derive(Default)]
+/// running server starts with what led up to now instead of an empty pane,
+/// and one whose feed dropped can be told what it missed. Each event is
+/// numbered as it is kept, and the feeds follow this rather than the shared
+/// channel, so that what they send carries the number.
 pub struct History {
-    events: Mutex<std::collections::VecDeque<(i64, Activity)>>,
+    kept: Mutex<Kept>,
+    live: tokio::sync::broadcast::Sender<(u64, Activity)>,
+    /// When this server started (ms since the epoch). Part of every event
+    /// id, so a position in one run is never taken for one in another.
+    run: i64,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// (number, when, event), oldest first.
+    events: std::collections::VecDeque<(u64, i64, Activity)>,
+    /// The number of the newest event ever kept; 0 before the first.
+    last: u64,
 }
 
 /// A few hundred requests' worth: each is a start, an account and an end.
 const HISTORY_MAX: usize = 900;
 
+/// What a feed starts with: see [`History::then_follow`].
+struct Replay {
+    /// The kept events being replayed, oldest first, each a
+    /// [`Activity::Past`] with its number.
+    past: Vec<(u64, Activity)>,
+    /// How many events after the listener's position are no longer kept.
+    missed: u64,
+    /// The number of the newest event at the moment of the replay.
+    position: u64,
+    live: tokio::sync::broadcast::Receiver<(u64, Activity)>,
+}
+
+/// The id a feed gives event `number` of the run that began at `run`, which
+/// a listener hands back as `Last-Event-ID` to say how far it got.
+fn event_id(run: i64, number: u64) -> String {
+    format!("{run}-{number}")
+}
+
+impl Default for History {
+    fn default() -> History {
+        let (live, _) = tokio::sync::broadcast::channel(512);
+        History { kept: Mutex::default(), live, run: crate::quota::now_ms() }
+    }
+}
+
 impl History {
     pub fn record(&self, event: Activity) {
-        let mut events = self.events.lock();
-        events.push_back((crate::quota::now_ms(), event));
-        while events.len() > HISTORY_MAX {
-            events.pop_front();
+        let mut kept = self.kept.lock();
+        kept.last += 1;
+        let number = kept.last;
+        kept.events.push_back((number, crate::quota::now_ms(), event.clone()));
+        while kept.events.len() > HISTORY_MAX {
+            kept.events.pop_front();
         }
+        // Sent under the lock, as `then_follow` subscribes under it: an
+        // event is in a listener's past or on its receiver, not both.
+        let _ = self.live.send((number, event));
     }
 
-    /// Everything kept, oldest first, together with a receiver for what
-    /// comes after it. Taken under one lock, so an event is in the past or
-    /// on the receiver, not both.
-    fn then_follow(&self, live: &tokio::sync::broadcast::Sender<Activity>) -> (Vec<Activity>, tokio::sync::broadcast::Receiver<Activity>) {
-        let events = self.events.lock();
-        let rx = live.subscribe();
-        (events.iter().map(|(at, e)| Activity::Past { at: *at, event: Box::new(e.clone()) }).collect(), rx)
+    /// The event number in an [`event_id`] from this run of the server.
+    /// `None` for an id from another run, or one that is not ours at all.
+    fn number(&self, id: &str) -> Option<u64> {
+        let (run, number) = id.trim().split_once('-')?;
+        (run.parse() == Ok(self.run)).then(|| number.parse().ok()).flatten()
+    }
+
+    /// What is kept, oldest first, together with a receiver for what comes
+    /// after it. A listener that names the last event it saw gets only what
+    /// came after that one; any other gets everything.
+    fn then_follow(&self, last_seen: Option<&str>) -> Replay {
+        let kept = self.kept.lock();
+        let live = self.live.subscribe();
+        // A number this run has not reached yet is not a position in it.
+        let after = last_seen.and_then(|id| self.number(id)).filter(|n| *n <= kept.last);
+        let past: Vec<(u64, Activity)> = kept
+            .events
+            .iter()
+            .filter(|(number, ..)| !matches!(after, Some(a) if *number <= a))
+            .map(|(number, at, e)| (*number, Activity::Past { at: *at, event: Box::new(e.clone()) }))
+            .collect();
+        // Between the listener's position and the oldest event still kept.
+        let missed = after.map_or(0, |a| (kept.last - a).saturating_sub(past.len() as u64));
+        Replay { past, missed, position: kept.last, live }
     }
 }
 
@@ -204,7 +273,7 @@ impl Activity {
             }
             Activity::Log(line) => json!({ "type": "log", "line": line }),
             // The event as it was, with when: `at` is what marks it as past.
-            Activity::Past { at, event } => {
+            Activity::Past { at, event } | Activity::Missed { at, event } => {
                 let mut v = event.to_json(titles, now);
                 v["at"] = json!(at);
                 v
@@ -396,7 +465,9 @@ pub async fn serve(ctx: Ctx, listener: TcpListener, mut shutdown: tokio::sync::w
             loop {
                 match rx.recv().await {
                     Ok(event) => ctx.history.record(event),
-                    Err(RecvError::Lagged(_)) => {}
+                    // The feeds follow the history, so this is where they
+                    // learn of it.
+                    Err(RecvError::Lagged(n)) => ctx.history.record(Activity::Log(format!("activity feed lagged; {n} events dropped"))),
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -720,7 +791,7 @@ async fn control(ctx: &Ctx, req: Request<Incoming>, auth: &Auth, asked_pool: Opt
             json_response(StatusCode::OK, q)
         }
         (Method::GET, "/corrall/sessions") => json_response(StatusCode::OK, ctx.pools.sessions(&ctx.titles, SESSIONS_LIMIT)),
-        (Method::GET, "/corrall/activity") => activity_stream(ctx),
+        (Method::GET, "/corrall/activity") => activity_stream(ctx, header_str(req.headers(), "last-event-id")),
         (Method::POST, "/corrall/probe") => match &ctx.prober {
             None => json_response(StatusCode::NOT_IMPLEMENTED, json!({ "ok": false, "error": "probe not available" })),
             Some(p) => probe_response(p.request_manual()),
@@ -830,25 +901,40 @@ async fn control(ctx: &Ctx, req: Request<Incoming>, auth: &Auth, asked_pool: Opt
 pub const SESSIONS_LIMIT: usize = 100;
 
 /// A comment line this often keeps an idle activity stream from being cut by
-/// anything between the daemon and its watcher.
-const ACTIVITY_PING: Duration = Duration::from_secs(15);
+/// anything between the daemon and its watcher, and tells the watcher the
+/// stream is alive.
+pub const ACTIVITY_PING: Duration = Duration::from_secs(15);
 
 /// `GET /corrall/activity` — the activity feed as server-sent events: one
-/// `data:` line per event carrying [`Activity::to_json`], a `: ping` comment
-/// every [`ACTIVITY_PING`]. Open until the client goes away. This is what
-/// `corrall attach` tails.
-fn activity_stream(ctx: &Ctx) -> Response<BoxBody> {
+/// `data:` line per event carrying [`Activity::to_json`], under an `id:`
+/// line with its place in the feed, and a `: ping` comment every
+/// [`ACTIVITY_PING`]. Open until the client goes away. A client that comes
+/// back names the last id it saw in `Last-Event-ID` and is sent what it
+/// missed, not the whole history. This is what `corrall attach` tails.
+fn activity_stream(ctx: &Ctx, last_seen: Option<&str>) -> Response<BoxBody> {
     use tokio::sync::broadcast::error::RecvError;
-    let (past, mut rx) = ctx.history.then_follow(&ctx.activity);
+    let Replay { past, missed, position, live: mut rx } = ctx.history.then_follow(last_seen);
+    let run = ctx.history.run;
+    let id = move |number: u64| event_id(run, number);
     let titles = ctx.titles.clone();
     let (tx, body_rx) = tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(64);
     tokio::spawn(async move {
-        if tx.send(Ok(Frame::data(Bytes::from_static(b": corrall activity\n\n")))).await.is_err() {
+        let mut opening = String::from(": corrall activity\n\n");
+        if missed > 0 {
+            let lost = Activity::Log(format!("activity feed resumed; {missed} earlier events are no longer kept"));
+            opening.push_str(&format!("data: {}\n\n", lost.to_json(&titles, 0)));
+        }
+        // With nothing to replay, say where the feed stands, so that the
+        // listener can ask for what it misses from here on.
+        if past.is_empty() {
+            opening.push_str(&format!("id: {}\n\n", id(position)));
+        }
+        if tx.send(Ok(Frame::data(Bytes::from(opening)))).await.is_err() {
             return;
         }
         // What led up to now first, then what happens from here on.
-        for event in past {
-            let frame = format!("data: {}\n\n", event.to_json(&titles, crate::quota::now_ms()));
+        for (number, event) in past {
+            let frame = format!("id: {}\ndata: {}\n\n", id(number), event.to_json(&titles, crate::quota::now_ms()));
             if tx.send(Ok(Frame::data(Bytes::from(frame)))).await.is_err() {
                 return;
             }
@@ -858,7 +944,7 @@ fn activity_stream(ctx: &Ctx) -> Response<BoxBody> {
         loop {
             let frame = tokio::select! {
                 r = rx.recv() => match r {
-                    Ok(a) => format!("data: {}\n\n", a.to_json(&titles, crate::quota::now_ms())),
+                    Ok((number, a)) => format!("id: {}\ndata: {}\n\n", id(number), a.to_json(&titles, crate::quota::now_ms())),
                     Err(RecvError::Lagged(n)) => format!("data: {}\n\n", Activity::Log(format!("activity feed lagged; {n} events dropped")).to_json(&titles, 0)),
                     Err(RecvError::Closed) => break,
                 },
@@ -1326,6 +1412,73 @@ pub fn parse_bind(host: &str, port: u16) -> Result<SocketAddr> {
 #[allow(dead_code)]
 pub fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
     h.get(k).and_then(|v| v.to_str().ok())
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{event_id, Activity, History, HISTORY_MAX};
+
+    fn history_of(events: usize) -> History {
+        let h = History::default();
+        (1..=events).for_each(|n| h.record(Activity::Log(format!("event {n}"))));
+        h
+    }
+
+    /// The replayed events as (number, line).
+    fn lines(past: &[(u64, Activity)]) -> Vec<(u64, String)> {
+        past.iter()
+            .map(|(number, a)| match a {
+                Activity::Past { event, .. } => match &**event {
+                    Activity::Log(line) => (*number, line.clone()),
+                    other => panic!("not a log line: {other:?}"),
+                },
+                other => panic!("not a past event: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_listener_that_names_the_last_event_it_saw_gets_what_came_after_it() {
+        let h = history_of(5);
+        let all = h.then_follow(None);
+        assert_eq!(all.past.len(), 5);
+        assert_eq!((all.missed, all.position), (0, 5));
+
+        let some = h.then_follow(Some(&event_id(h.run, 3)));
+        assert_eq!(lines(&some.past), [(4, "event 4".to_string()), (5, "event 5".to_string())]);
+        assert_eq!((some.missed, some.position), (0, 5));
+
+        // Nothing missed: nothing replayed, and the position to go on from.
+        let mut none = h.then_follow(Some(&event_id(h.run, 5)));
+        assert!(none.past.is_empty());
+        assert_eq!((none.missed, none.position), (0, 5));
+        // What happens next arrives once, with its number.
+        h.record(Activity::Log("event 6".into()));
+        assert!(matches!(none.live.try_recv(), Ok((6, Activity::Log(line))) if line == "event 6"));
+        assert!(none.live.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_id_that_is_not_a_position_in_this_run_gets_everything() {
+        let h = history_of(3);
+        // Another run of the server, nonsense, and a number not reached yet.
+        for id in [event_id(h.run - 1, 2), "nonsense".to_string(), String::new(), "-2".to_string(), event_id(h.run, 99)] {
+            let replay = h.then_follow(Some(&id));
+            assert_eq!((replay.past.len(), replay.missed), (3, 0), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_listener_away_for_more_than_is_kept_is_told_how_much_is_gone() {
+        let h = history_of(HISTORY_MAX + 100);
+        let replay = h.then_follow(Some(&event_id(h.run, 40)));
+        // 41 to 100 fell out of the history while it was away.
+        assert_eq!(replay.missed, 60);
+        assert_eq!(replay.past.len(), HISTORY_MAX);
+        assert_eq!(replay.past[0].0, 101);
+        // One that was never there missed nothing: it gets what there is.
+        assert_eq!(h.then_follow(None).missed, 0);
+    }
 }
 
 #[cfg(test)]

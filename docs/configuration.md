@@ -202,7 +202,7 @@ refused.
 | `GET quota` | Tier-weighted fleet quota for status lines, for the addressed pool |
 | `GET metrics` | Prometheus text format. Per-account series carry a `pool="…"` label |
 | `GET sessions` | Who is being served: `{ active, known, names, shown, sessions: [...] }`, one entry per session heard from in the last hour across every pool (at most 100; `active` and `known` count them all), those with a request open first, then the most recent. Each has `id`, `pool`, `client`, `name`, `title`, `project`, `account`, `model` (the one most of its requests named), `active`, `inFlight`, `busyMs` (how long its oldest open request has run, else null), `idleMs`, `ageMs`, `firstSeen`, `lastSeen`, `requests`, `tokens` (`input`, `output`, `cacheRead`, `cacheCreation`) and `cacheHit` (cache reads as a share of prompt tokens). `names` is whether `sessionTitles` is on |
-| `GET activity` | The activity feed as server-sent events: one JSON object per `data:` line (`type` is `start`, `account`, `end` or `log`), a `: ping` comment every 15 s. Stays open until the client leaves. What `corrall attach` tails. A `start` carries the request's `bytes` and `tools` (how many tool definitions it sends in full rather than deferred); an `end` carries `tokens` (`input`, `cacheRead`, `cacheCreation`, `output`) when the response reported usage. The feed opens with the last 900 events the server saw, oldest first, each with `at` (ms since the epoch) to mark it as past; events without `at` are live |
+| `GET activity` | The activity feed as server-sent events: one JSON object per `data:` line (`type` is `start`, `account`, `end` or `log`), a `: ping` comment every 15 s. Stays open until the client leaves. What `corrall attach` tails. A `start` carries the request's `bytes` and `tools` (how many tool definitions it sends in full rather than deferred); an `end` carries `tokens` (`input`, `cacheRead`, `cacheCreation`, `output`) when the response reported usage. The feed opens with the last 900 events the server saw, oldest first, each with `at` (ms since the epoch) to mark it as past; events without `at` are live. Every event comes with an `id:` line. A client that reconnects with the last one it saw in a `Last-Event-ID` header is sent only the events after it (again with `at`), and a `log` line saying how many are no longer kept if it was away for more than 900; with nothing to replay, the feed opens with a bare `id:` giving its position |
 | `POST reload` | Re-read the config |
 | `POST probe` | Start a quota probe of every OAuth account now. `{ ok: true, result: "started" }`, or `ok: false` with `result` `already-running` / `too-soon` (and `waitSeconds`) |
 | `POST switch` `{ "account": "…", "pool"? }` | Prefer one account. Without a pool, every pool is searched |
@@ -272,7 +272,11 @@ distributed, an account coming back (`Account "a" can serve again`), probes,
 warnings, and requests that failed. Requests that went through are left to the
 sessions table; `t` lists them in the pane too, and the log screen always has
 them. An attached dashboard starts with the server's recent history rather
-than an empty pane, each line at the time it happened.
+than an empty pane, each line at the time it happened. When its connection to
+the server drops, as a laptop's does each time the laptop sleeps, it
+reconnects and is sent what it missed, so the pane has no gap. It says nothing
+about a drop that is over within half a minute; a longer one gets a line when
+it has lasted that long and another when the feed is back.
 
 A finished request's line in the log ends with what it cost, `184.2k in (96%
 cached), 250 out`, and carries the size of the request body beside the model.

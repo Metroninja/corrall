@@ -379,6 +379,9 @@ pub struct Tui {
     every_request: bool,
     /// When the event being handled happened, if not now (a replayed one).
     past: Option<i64>,
+    /// Whether that replayed event is one this dashboard's feed missed while
+    /// it was down, which nothing has logged yet.
+    missed: bool,
     activity_file: Option<std::fs::File>,
     done_tx: tokio::sync::mpsc::UnboundedSender<Done>,
     done_rx: tokio::sync::mpsc::UnboundedReceiver<Done>,
@@ -415,6 +418,7 @@ impl Tui {
             message: None,
             every_request: false,
             past: None,
+            missed: false,
             activity_file,
             done_tx,
             done_rx,
@@ -438,7 +442,8 @@ impl Tui {
     fn push_log(&mut self, line: String, severity: Severity) {
         let line = safe_text(&line, 300);
         // A replayed line was written when it happened, by whoever saw it.
-        if let (Some(f), None) = (&mut self.activity_file, self.past) {
+        // One the feed missed while it was down was seen by nobody.
+        if let (Some(f), true) = (&mut self.activity_file, self.past.is_none() || self.missed) {
             let _ = writeln!(f, "{line}");
         }
         self.log.push_front((line, severity));
@@ -464,6 +469,11 @@ impl Tui {
                 self.past = Some(at);
                 self.on_activity(st, *event);
                 self.past = None;
+            }
+            Activity::Missed { at, event } => {
+                (self.past, self.missed) = (Some(at), true);
+                self.on_activity(st, *event);
+                (self.past, self.missed) = (None, false);
             }
             Activity::Start { id, method, path, model, session, client, label, bytes, .. } => {
                 let (mut sess, width) = self.backend.session_label(st, session.as_deref(), label);
@@ -1596,6 +1606,27 @@ mod tests {
         tui.screen = Screen::Log(LogView { offset: 0, problems_only: true });
         let screen = drawn(&tui, 150, 24, &st, &Value::Null);
         assert!(screen.matches("POST /v1/messages").count() == 1 && !screen.contains("Switched to account"), "{screen}");
+    }
+
+    /// `--activity-log` holds what this dashboard saw. The history it opened
+    /// with was not its to log; what its feed missed while down is, with the
+    /// time it happened.
+    #[test]
+    fn events_missed_while_the_feed_was_down_are_logged_and_history_is_not() {
+        let st = sample_status();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut tui = Tui::new(Backend::Remote(Remote::new("http://127.0.0.1:3456", "k").unwrap()), Some(file.reopen().unwrap()));
+        let then = crate::quota::now_ms() - 3 * 3600 * 1000;
+        tui.on_activity(&st, Activity::Past { at: then, event: Box::new(Activity::Log("before the dashboard opened".into())) });
+        tui.on_activity(&st, Activity::Missed { at: then, event: Box::new(Activity::Log("while the feed was down".into())) });
+        tui.on_activity(&st, Activity::Log("now".into()));
+        assert!(tui.past.is_none() && !tui.missed);
+        assert_eq!(tui.log.len(), 3, "all three are on screen");
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains(&ts_at(then)) && lines[0].ends_with("while the feed was down"), "{lines:?}");
+        assert!(lines[1].ends_with("now"), "{lines:?}");
     }
 
     #[test]
