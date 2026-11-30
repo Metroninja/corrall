@@ -117,6 +117,8 @@ pub struct Remote {
     owns_config: bool,
     /// How long the feed may say nothing before it is taken for dead.
     feed_silent: Duration,
+    /// How long the feed may be down before the pane is told.
+    brief_outage: Duration,
 }
 
 /// What to do with the events a feed connection opens with, the ones the
@@ -153,9 +155,35 @@ struct Outage {
     last_heard: SystemTime,
     /// Why the connection ended, if one did.
     why: String,
-    /// Whether the pane has been told and, if so, whether what it was told
-    /// was the server's own answer (a refusal) rather than a dead link.
-    told: Option<bool>,
+    /// What the pane has been told about it.
+    told: Told,
+}
+
+/// What the pane has been told about an outage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    Nothing,
+    /// That the link is down.
+    LinkDown,
+    /// That the server answered, and refused.
+    Refused,
+}
+
+/// How an attempt to open the feed failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    /// The link is down: nothing answered, or nothing that is a feed. It may
+    /// be back in a moment.
+    Down,
+    /// The server answered, and the answer was no. Waiting will not change it.
+    Refused,
+}
+
+/// A feed that could not be opened.
+struct NoFeed {
+    kind: Failure,
+    /// What is wrong, for the pane.
+    problem: String,
 }
 
 impl Remote {
@@ -179,6 +207,7 @@ impl Remote {
             activity,
             owns_config: false,
             feed_silent: FEED_SILENT,
+            brief_outage: BRIEF_OUTAGE,
         })
     }
 
@@ -368,26 +397,35 @@ impl Remote {
                     };
                     if let Some(o) = outage.take() {
                         let away = SystemTime::now().duration_since(o.last_heard).unwrap_or_default();
-                        match replay {
+                        match (replay, o.told) {
                             // An older server: there is no telling what went by.
-                            Replay::Skip => self.say(&format!(
+                            (Replay::Skip, _) => self.say(&format!(
                                 "WARN attach: activity feed was down for {} ({}); this server cannot replay what was missed",
                                 span(away),
                                 o.why
                             )),
-                            _ if o.told.is_some() => self.say(&format!("attach: activity feed is back after {}", span(away))),
-                            _ => {}
+                            // Over before it was worth a line: so is its end.
+                            (_, Told::Nothing) => {}
+                            (_, Told::LinkDown | Told::Refused) => self.say(&format!("attach: activity feed is back after {}", span(away))),
                         }
                     }
                     connected_before = true;
                     delay = RECONNECT_MIN;
                     let (why, last_heard) = self.pump(feed, replay, &mut last_id).await;
-                    outage = Some(Outage { noticed: Instant::now(), last_heard, why, told: None });
+                    outage = Some(Outage { noticed: Instant::now(), last_heard, why, told: Told::Nothing });
                 }
-                Err((problem, answered)) => {
-                    let o = outage.get_or_insert_with(|| Outage { noticed: Instant::now(), last_heard: SystemTime::now(), why: String::new(), told: None });
-                    if worth_a_line(o.told, answered, o.noticed.elapsed()) {
-                        o.told = Some(answered);
+                Err(NoFeed { kind, problem }) => {
+                    let o = outage.get_or_insert_with(|| Outage {
+                        noticed: Instant::now(),
+                        last_heard: SystemTime::now(),
+                        why: String::new(),
+                        told: Told::Nothing,
+                    });
+                    if worth_a_line(o.told, kind, o.noticed.elapsed(), self.brief_outage) {
+                        o.told = match kind {
+                            Failure::Down => Told::LinkDown,
+                            Failure::Refused => Told::Refused,
+                        };
                         self.say(&format!("WARN attach: {problem}; retrying"));
                     }
                 }
@@ -398,11 +436,10 @@ impl Remote {
     }
 
     /// Ask for the feed and wait for its first bytes: the greeting a server
-    /// sends at once. A 200 with nothing behind it is not a feed. The error
-    /// is what is wrong, and whether that is the server's own answer rather
-    /// than a link that may be back in a moment.
-    async fn open_feed(&self, last_id: Option<&str>) -> std::result::Result<Feed, (String, bool)> {
-        let down = |why: String| (format!("activity feed is down ({why})"), false);
+    /// sends at once. A 200 with nothing behind it is not a feed.
+    async fn open_feed(&self, last_id: Option<&str>) -> std::result::Result<Feed, NoFeed> {
+        let down = |why: String| NoFeed { kind: Failure::Down, problem: format!("activity feed is down ({why})") };
+        let refused = |problem: String| NoFeed { kind: Failure::Refused, problem };
         let silent = || down(format!("silent for {}s", self.feed_silent.as_secs()));
         let mut req = self.client.get(format!("{}/corrall/activity", self.base)).header("x-api-key", &self.key);
         if let Some(id) = last_id {
@@ -419,8 +456,8 @@ impl Remote {
             s if s.is_success() => {}
             // A daemon from before the feed existed. Status still polls, so
             // the table works; say why the pane is quiet.
-            reqwest::StatusCode::NOT_FOUND => return Err(("this server predates /corrall/activity; update and restart it for a live pane".into(), true)),
-            s => return Err((format!("activity feed refused (HTTP {s})"), true)),
+            reqwest::StatusCode::NOT_FOUND => return Err(refused("this server predates /corrall/activity; update and restart it for a live pane".into())),
+            s => return Err(refused(format!("activity feed refused (HTTP {s})"))),
         }
         let resumable = response.headers().get(FEED_HEADER).is_some_and(|v| v == FEED_RESUMABLE);
         let opening = match tokio::time::timeout(self.feed_silent, response.chunk()).await {
@@ -484,15 +521,20 @@ impl Remote {
 }
 
 /// Whether a failed attempt to get the feed back is news for the pane.
-/// `told` is what it has been told about this outage (see [`Outage`]),
-/// `answered` whether this failure is the server's own answer, `trying` how
-/// long the feed has been down, in time spent trying. A dead link is worth
-/// a line once it has lasted; an answer is worth one at once, also after a
-/// line about the link, since waiting will not change it.
-fn worth_a_line(told: Option<bool>, answered: bool, trying: Duration) -> bool {
-    match told {
-        None => answered || trying >= BRIEF_OUTAGE,
-        Some(told_answer) => answered && !told_answer,
+/// `told` is what it has been told about this outage, `trying` how long the
+/// feed has been down, in time spent trying, and `brief` how long that may be
+/// before it is worth mentioning.
+fn worth_a_line(told: Told, failure: Failure, trying: Duration, brief: Duration) -> bool {
+    match (told, failure) {
+        // A dead link is news once it has lasted,
+        (Told::Nothing, Failure::Down) => trying >= brief,
+        // and only once, however long it goes on.
+        (Told::LinkDown, Failure::Down) => false,
+        // A refusal is news at once, also after a line about the link:
+        // waiting will not change it.
+        (Told::Nothing | Told::LinkDown, Failure::Refused) => true,
+        // Once that is said there is nothing to add.
+        (Told::Refused, _) => false,
     }
 }
 
@@ -621,14 +663,15 @@ mod tests {
     #[test]
     fn a_dead_link_is_news_once_it_lasts_and_an_answer_at_once() {
         let (short, long) = (Duration::from_secs(5), BRIEF_OUTAGE);
-        assert!(!worth_a_line(None, false, short), "a laptop waking up");
-        assert!(worth_a_line(None, false, long));
-        assert!(worth_a_line(None, true, short), "a 401 is not going to pass");
+        let worth_a_line = |told, failure, trying| worth_a_line(told, failure, trying, BRIEF_OUTAGE);
+        assert!(!worth_a_line(Told::Nothing, Failure::Down, short), "a laptop waking up");
+        assert!(worth_a_line(Told::Nothing, Failure::Down, long));
+        assert!(worth_a_line(Told::Nothing, Failure::Refused, short), "a 401 is not going to pass");
         // One line per outage about the link, however long it goes on.
-        assert!(!worth_a_line(Some(false), false, long * 10));
+        assert!(!worth_a_line(Told::LinkDown, Failure::Down, long * 10));
         // Then the server comes back and refuses: that is something else.
-        assert!(worth_a_line(Some(false), true, long));
-        assert!(!worth_a_line(Some(true), true, long) && !worth_a_line(Some(true), false, long));
+        assert!(worth_a_line(Told::LinkDown, Failure::Refused, long));
+        assert!(!worth_a_line(Told::Refused, Failure::Refused, long) && !worth_a_line(Told::Refused, Failure::Down, long));
     }
 
     const GREETING: &str = ": corrall activity\n\n";
@@ -688,8 +731,14 @@ mod tests {
 
     /// The feed of a `Remote` tailing `base`, without its status poller.
     fn tail(base: &str, feed_silent: Duration) -> broadcast::Receiver<Activity> {
+        tail_patient(base, feed_silent, BRIEF_OUTAGE)
+    }
+
+    /// The same, of a `Remote` that calls an outage brief for `brief_outage`.
+    fn tail_patient(base: &str, feed_silent: Duration, brief_outage: Duration) -> broadcast::Receiver<Activity> {
         let mut remote = Remote::new(base, "k").unwrap();
         remote.feed_silent = feed_silent;
+        remote.brief_outage = brief_outage;
         let rx = remote.subscribe();
         tokio::spawn(async move { remote.tail_activity().await });
         rx
@@ -697,13 +746,18 @@ mod tests {
 
     /// The next thing the pane is sent, in a few words.
     async fn next(rx: &mut broadcast::Receiver<Activity>) -> String {
+        next_within(rx, Duration::from_secs(5)).await
+    }
+
+    /// The same, for a wait that is known to be long.
+    async fn next_within(rx: &mut broadcast::Receiver<Activity>, patience: Duration) -> String {
         fn line(a: &Activity) -> String {
             match a {
                 Activity::Log(line) => line.clone(),
                 other => format!("{other:?}"),
             }
         }
-        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the feed kept flowing").expect("nothing was dropped") {
+        match tokio::time::timeout(patience, rx.recv()).await.expect("the feed kept flowing").expect("nothing was dropped") {
             Activity::Past { at, event } => format!("past@{at} {}", line(&event)),
             Activity::Missed { at, event } => format!("missed@{at} {}", line(&event)),
             a => line(&a),
@@ -787,6 +841,34 @@ mod tests {
         heads.recv().await.unwrap();
         assert!(heads.recv().await.unwrap().contains("last-event-id: 5-1"));
         assert_eq!(next(&mut rx).await, "missed@2000 two");
+    }
+
+    /// An outage that outlasts its welcome gets two lines in all: one when it
+    /// has gone on long enough to mention, however many attempts fail after
+    /// that, and one when the feed is back.
+    #[tokio::test]
+    async fn a_long_outage_gets_one_line_when_it_has_lasted_and_one_when_it_ends() {
+        let (base, mut heads) = feed_server(vec![
+            feed(true, &[GREETING, &event(Some("5-1"), "one", None)].concat()),
+            // The reconnect delays are real: these fail about 1s and 3s into
+            // the outage, and the feed is back about 7s in.
+            "<hold>".to_string(),
+            "<hold>".to_string(),
+            feed(true, &[GREETING, &event(Some("5-2"), "two", Some(2000)), "<hold>"].concat()),
+        ])
+        .await;
+        let mut rx = tail_patient(&base, Duration::from_millis(200), Duration::from_millis(500));
+        assert_eq!(next(&mut rx).await, "one");
+        let down = next(&mut rx).await;
+        assert!(down.starts_with("WARN attach: activity feed is down (silent for ") && down.ends_with("; retrying"), "{down}");
+        // The second attempt to fail says nothing: the next line is the end.
+        let back = next_within(&mut rx, Duration::from_secs(15)).await;
+        assert!(back.starts_with("attach: activity feed is back after "), "{back}");
+        assert_eq!(next(&mut rx).await, "missed@2000 two");
+        for _ in 0..3 {
+            heads.recv().await.unwrap();
+        }
+        assert!(heads.recv().await.unwrap().contains("last-event-id: 5-1"), "the outage did not lose the feed's place");
     }
 
     /// A server that takes the request and never answers it, and one that
